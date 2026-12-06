@@ -14,7 +14,7 @@ A poll is **changed** when the competitor's canonical listing differs from its *
 - **Text:** decode HTML entities, Unicode NFKC, collapse whitespace, trim, and compare case-insensitively. Case changes don't count (amended 2026-12-06, see D10). Punctuation is kept. There is no similarity threshold: a one-word edit ("now free") is exactly what a PM wants to see.
 - **Price:** parsed into amount, currency, per-seat or flat, and billing period, with 0 or "Free" meaning free (currency ignored). A difference in any part is a change, so €10/seat/mo → €96/yr counts. A price we can't parse makes the listing **incomplete**; we don't guess and don't compare it (amended 2026-12-06, see D10).
 
-**Changed, summarised by a template with no LLM call:** delisted (a 404 after a listed state) and listed again. If a relisted listing's content differs from its last listed state, that content change gets an LLM summary. One 404 is enough to mark a competitor delisted.
+**Changed, summarised by a template with no LLM call:** removed (**two not-found polls in a row** after it was listed; amended 2026-12-06, see D11) and back again (the first 200 after a removal, complete or not). If a returning listing's content differs from its last good version, that content change gets an LLM summary. An id that never returned a listing is never "removed".
 
 **Not a change:**
 - noise fields, key order, extra fields and format variants
@@ -34,7 +34,7 @@ A poll is **changed** when the competitor's canonical listing differs from its *
 - Hashing the raw body: it changes on every request.
 - A fuzzy similarity threshold: it misses one-word edits.
 - Comparing the fields that are present in an incomplete response: more logic, for a gain of one poll interval.
-- Requiring two 404s before marking a competitor delisted: worth it for a real website, not for this source.
+- One 404 to mark a competitor removed: we first chose this, then switched to two in a row (D11), which is cheap insurance against a transient 404 on a real site.
 
 ---
 
@@ -117,3 +117,35 @@ Vitest with Testcontainers: one `postgres:18-alpine` container per test run (the
 - A burst-capable token bucket matching the source's capacity of 5: faster first requests, but bursts leave no room for retries.
 - Per-request backoff on 429 without a global pause: other requests would keep hitting the limit.
 - Comparing case-sensitively, which was D1's first version. The decision was to never count case changes.
+
+## D11. Storage, change detection and scheduling
+
+*Decided 2026-12-06.*
+
+**Storage.** There are three tables.
+- `polls`: one small row per poll, including unchanged, incomplete, not-found and failed polls. A row holds a timestamp, an enum outcome, an enum event, a version reference, a short detail (e.g. `timeout`, `price:unparseable`), attempts and duration: roughly 100 bytes.
+- `listing_versions`: each distinct listing content, stored **once per competitor**, unique on `(competitor_id, hash)`. A competitor whose tagline flips A↔B has 2 versions however many polls it has.
+- `competitors`: holds the scheduling and detection state (`next_poll_at`, `availability`, `baseline_version_id`, `consecutive_not_found`), so detecting a change never scans history.
+
+At 6,000 competitors every 15 minutes, 90 days is about 52M poll rows, roughly 5–8 GB with indexes.
+
+**Detection** is a pure function, `detectChange(state, observation)`.
+- A complete poll is compared with the **last good version**, not the previous poll.
+- Incomplete and failed polls are recorded but never compared.
+- **Two not-found polls in a row** turn a listed competitor into `removed`. A failed poll in between doesn't break the streak, because it carries no information; any 200 does.
+- The first 200 after a removal is `returned`, and its `previous_version_id` points at the last good version, so the summary step can tell whether the content also changed.
+
+**Scheduling.**
+- The database drives it. Each loop claims due competitors oldest-first, with `FOR UPDATE SKIP LOCKED`, and pushes `next_poll_at` a full interval ahead **in the same statement, before fetching**.
+- Several pollers (processes or replicas) never get the same competitor. A crash or restart can lose at most the claimed polls, which are re-polled next interval, and can never double-poll.
+- Under overload, everyone falls behind evenly, because the most overdue are always claimed first.
+- Up to 16 fetches are in flight at a time; the shared rate limiter does the pacing.
+- The next poll is due an interval after it was **claimed**, not after it was due. So a backlog doesn't turn into a catch-up storm.
+
+**Saving a poll** is one transaction: lock the competitor row, upsert the version, insert the poll and update the detection state. A competitor deleted while its fetch was in flight is simply dropped.
+
+**Live check:** six competitors were polled every 10 s for 110 s while the source changed version every 20 s. Each got 11 polls. The events matched the source's real changes, including removed→returned for ferry-pay, and the unknown id was never marked removed.
+
+**Left out:**
+- Pruning polls older than the retention window. At this scale, partitioning `polls` by month and dropping old partitions would be the way to do it.
+- Running the poller separately from the API process. It's the same code; it would only need a flag.

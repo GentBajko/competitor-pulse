@@ -17,3 +17,12 @@ export async function createEmptyDatabase(): Promise<string> {
   url.pathname = `/${name}`;
   return url.toString();
 }
+
+/** A fresh database with all migrations applied, plus a drizzle handle on it. */
+export async function createMigratedDatabase() {
+  const { createDb } = await import('../src/db/client.ts');
+  const { runMigrations } = await import('../src/db/migrate.ts');
+  const handle = createDb(await createEmptyDatabase());
+  await runMigrations(handle.pool);
+  return handle;
+}
