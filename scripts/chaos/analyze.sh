@@ -47,4 +47,4 @@ done
 echo '### source stats / llm stats / app errors'
 cat "$OUT/source-stats.json" "$OUT/llm-stats.json"; echo
 grep -c '"level":50' "$OUT/app.log" || true
-grep '"level":50' "$OUT/app.log" | head -5 | cut -c1-300
+grep '"level":50' "$OUT/app.log" | head -5 | cut -c1-300 || true
