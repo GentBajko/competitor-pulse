@@ -1,7 +1,7 @@
 // Field-level diff between two listing versions, using the same notion of "changed" as the
 // hash: case and price formatting differences are not changes.
 import type { ListingField } from '../listing/normalize.ts';
-import { priceKey, type Price } from '../listing/price.ts';
+import { formatPrice, priceKey, type Price } from '../listing/price.ts';
 import { comparableText } from '../listing/text.ts';
 
 export type VersionContent = {
@@ -24,7 +24,11 @@ export function diffListings(before: VersionContent, after: VersionContent): Fie
   text('title');
   text('tagline');
   if (priceKey(before.price) !== priceKey(after.price)) {
-    changes.push({ field: 'price', before: before.priceText, after: after.priceText });
+    changes.push({
+      field: 'price',
+      before: formatPrice(before.price),
+      after: formatPrice(after.price),
+    });
   }
   text('description');
   return changes;

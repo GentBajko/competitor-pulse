@@ -22,7 +22,7 @@ type Logger = {
 
 export type SummaryWorkerDeps = {
   db: Db;
-  summarize: (prompt: SummaryPrompt) => Promise<LlmResult>;
+  summarize: (prompt: SummaryPrompt, signal?: AbortSignal) => Promise<LlmResult>;
   dailyCap: number;
   log: Logger;
   concurrency?: number;
@@ -30,10 +30,19 @@ export type SummaryWorkerDeps = {
 };
 
 async function claimPending(db: Db, limit: number) {
+  // Jobs whose attempts were all used up by workers that died mid-call (lease expired, no
+  // outcome saved) are given up here, never claimed again: the attempt limit holds even then.
+  await db.execute(sql`
+    update summaries
+    set status = 'failed',
+        last_error = coalesce(last_error || '; ', '') || 'last attempt was interrupted',
+        updated_at = now()
+    where status = 'pending' and attempts >= ${SUMMARY_MAX_ATTEMPTS} and next_attempt_at <= now()
+  `);
   const result = await db.execute<{ poll_id: number; attempts: number }>(sql`
     with due as (
       select poll_id from summaries
-      where status = 'pending' and next_attempt_at <= now()
+      where status = 'pending' and next_attempt_at <= now() and attempts < ${SUMMARY_MAX_ATTEMPTS}
       order by next_attempt_at
       limit ${limit}
       for update skip locked
@@ -107,6 +116,7 @@ async function summarizeOne(
   deps: SummaryWorkerDeps,
   pollId: number,
   attempt: number,
+  signal: AbortSignal | undefined,
 ): Promise<Outcome> {
   const change = await loadChange(deps.db, pollId);
   if (!change) return { status: 'failed', lastError: 'listing versions missing' };
@@ -120,6 +130,7 @@ async function summarizeOne(
   }
   const result = await deps.summarize(
     buildPrompt({ competitorId: change.competitorId, title: change.after.title, changes }),
+    signal,
   );
   switch (result.kind) {
     case 'ok':
@@ -138,12 +149,15 @@ async function summarizeOne(
 }
 
 /** One pass: claims due summaries and processes them. Returns how many it processed. */
-export async function runSummaryPass(deps: SummaryWorkerDeps): Promise<number> {
+export async function runSummaryPass(
+  deps: SummaryWorkerDeps,
+  signal?: AbortSignal,
+): Promise<number> {
   const jobs = await claimPending(deps.db, deps.concurrency ?? 4);
   await Promise.all(
     jobs.map(async ({ pollId, attempt }) => {
       try {
-        const outcome = await summarizeOne(deps, pollId, attempt);
+        const outcome = await summarizeOne(deps, pollId, attempt, signal);
         await save(deps.db, pollId, outcome);
         deps.log.info({ pollId, attempt, status: outcome.status }, 'summary attempt');
       } catch (error) {
@@ -160,6 +174,8 @@ export class SummaryWorker {
   #running = false;
   #loop: Promise<void> | undefined;
   #wake: (() => void) | undefined;
+  /** Aborts LLM calls in flight at shutdown; they're saved as retryable and picked up again. */
+  readonly #shutdown = new AbortController();
 
   constructor(deps: SummaryWorkerDeps) {
     this.#deps = deps;
@@ -173,6 +189,7 @@ export class SummaryWorker {
 
   async stop(): Promise<void> {
     this.#running = false;
+    this.#shutdown.abort();
     this.#wake?.();
     await this.#loop;
   }
@@ -181,7 +198,7 @@ export class SummaryWorker {
     while (this.#running) {
       let processed = 0;
       try {
-        processed = await runSummaryPass(this.#deps);
+        processed = await runSummaryPass(this.#deps, this.#shutdown.signal);
       } catch (error) {
         this.#deps.log.error({ err: error }, 'summary pass failed');
       }

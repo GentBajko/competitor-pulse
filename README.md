@@ -50,7 +50,7 @@ Other settings:
 - **What counts as a change** (D1, D10). Only title, tagline, price and description are compared, after normalisation:
   - HTML entities are decoded, whitespace is collapsed, and case doesn't count.
   - Price is parsed into amount, currency, per-seat and period, so `$39/mo` and `USD 39 per month` are the same, and `$0/mo` is `Free`.
-  - A listing with a field missing, or a price that can't be parsed, is marked *incomplete*: it is stored but never compared.
+  - A listing with a field missing, or a price that can't be parsed, is marked *incomplete*: it is stored but never compared. If the same field stays incomplete for 3 polls in a row (say the price becomes "Contact sales"), that counts as a change.
   - A competitor counts as removed after two not-found polls in a row.
   - *Considered instead:* hashing the raw response, which changes on every request; and fuzzy matching, which misses one-word edits such as "now free".
 - **Rate limit** (D10). One limiter is shared by every request, because the source's limit is global.
@@ -106,14 +106,15 @@ Other settings:
 **90 days of every poll is about 52M rows** (6,000 × 96 polls a day × 90 days).
 - Poll rows are small, about 100 bytes: outcome, event, timestamps and a pointer to the listing version. The content itself is stored once per distinct version.
 - That comes to roughly 5–8 GB with indexes.
-- Timeline pages use keyset pagination, so older pages cost the same as the first.
+- Timeline pages use keyset pagination on an index matching the cursor, so older pages cost the same as the first.
 - The competitor list reads last-poll and last-change fields stored on each competitor's row, so it never scans history.
 
 ## Left out on purpose
 
 - **Pruning old polls.** At this scale I'd partition `polls` by month and drop partitions older than the retention window.
-- **Separate poller and API processes.** It's the same code, and the claim design already supports several pollers; it would only need a flag.
+- **Separate poller and API processes.** It's the same code, and the claim design already supports several pollers. The rate limiter is per process, though, so several pollers would each need 1/N of the limit, or a limiter shared through Postgres.
 - **Tiered polling and summary reuse,** described above.
+- **Re-baselining after a normalisation change.** Bumping the normalisation version would make every competitor report one false change.
 - **Frontend unit tests.** The UI was checked end to end in a browser against the live stack, and the contract it relies on is tested on the backend.
 - **Auth, styling and cloud deployment.**
 

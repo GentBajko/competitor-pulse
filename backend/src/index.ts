@@ -51,7 +51,7 @@ await app.listen({ host: config.server.host, port: config.server.port });
 const source = createSource(config.source);
 const poller = new Poller({
   db,
-  fetchListing: (id) => source.fetchListing(id),
+  fetchListing: (id, signal) => source.fetchListing(id, signal),
   intervalSeconds: config.source.pollIntervalSeconds,
   log: app.log,
 });
@@ -62,7 +62,7 @@ app.log.info({ intervalSeconds: config.source.pollIntervalSeconds }, 'poller sta
 const llm = createLlmClient(config.llm);
 const summaryWorker = new SummaryWorker({
   db,
-  summarize: (prompt) => llm.summarize(prompt),
+  summarize: (prompt, signal) => llm.summarize(prompt, signal),
   dailyCap: config.llm.dailyCap,
   log: app.log,
 });

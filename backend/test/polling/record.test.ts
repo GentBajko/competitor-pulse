@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Db } from '../../src/db/client.ts';
 import { addCompetitor } from '../../src/db/competitors.ts';
-import { competitors, listingVersions, polls } from '../../src/db/schema.ts';
+import { competitors, listingVersions, polls, summaries } from '../../src/db/schema.ts';
 import { normalizeListing } from '../../src/listing/normalize.ts';
 import { recordPoll, type PollResult } from '../../src/polling/record.ts';
 import { createMigratedDatabase } from '../db.ts';
@@ -106,6 +106,54 @@ describe('recordPoll', () => {
     expect(rows[4]?.previousVersionId).toBe(rows[0]?.versionId);
     const [state] = await db.select().from(competitors).where(eq(competitors.id, 'ferry'));
     expect(state).toMatchObject({ availability: 'listed', consecutiveNotFound: 0 });
+  });
+
+  it('reports a price that stays unreadable for 3 polls, and its recovery (review finding)', async () => {
+    await addCompetitor(db, 'sales');
+    await recordPoll(db, ok('sales', '$39/mo'));
+    const unreadable = () =>
+      result('sales', {
+        outcome: 'incomplete',
+        detail: 'price:unparseable',
+        priceText: 'Contact sales',
+      });
+    const third = [
+      await recordPoll(db, unreadable()),
+      await recordPoll(db, unreadable()),
+      await recordPoll(db, unreadable()),
+    ][2];
+    expect(third?.event).toBe('changed');
+    const [summary] = await db
+      .select()
+      .from(summaries)
+      .where(eq(summaries.pollId, third?.pollId ?? -1));
+    expect(summary).toMatchObject({ status: 'ready', source: 'template' });
+    expect(summary?.text).toContain('Contact sales');
+    expect(summary?.text).toContain('$39/mo');
+
+    expect((await recordPoll(db, unreadable()))?.event).toBeNull();
+    const back = await recordPoll(db, ok('sales', '$39/mo'));
+    expect(back?.event).toBe('changed');
+    const [backSummary] = await db
+      .select()
+      .from(summaries)
+      .where(eq(summaries.pollId, back?.pollId ?? -1));
+    expect(backSummary).toMatchObject({ status: 'ready', source: 'template' });
+    expect(backSummary?.text).toContain('complete again');
+  });
+
+  it('a return with no earlier good version gets fixed text, not a doomed LLM job (review finding)', async () => {
+    await addCompetitor(db, 'flaky');
+    await recordPoll(db, result('flaky', { outcome: 'incomplete', detail: 'title:missing' }));
+    await recordPoll(db, notFound('flaky'));
+    await recordPoll(db, notFound('flaky'));
+    const back = await recordPoll(db, ok('flaky', '$5/mo'));
+    expect(back?.event).toBe('returned');
+    const [summary] = await db
+      .select()
+      .from(summaries)
+      .where(eq(summaries.pollId, back?.pollId ?? -1));
+    expect(summary).toMatchObject({ status: 'ready', source: 'template' });
   });
 
   it('drops the result if the competitor was deleted while it was being fetched', async () => {

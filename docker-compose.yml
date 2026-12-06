@@ -85,8 +85,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    # Time between SIGTERM and SIGKILL. Shutdown itself takes well under a second (the poller
-    # releases its claims instead of waiting for slow fetches); this is just an explicit margin.
+    # Time between SIGTERM and SIGKILL. Shutdown aborts in-flight fetches and LLM calls and
+    # releases claims, so it takes well under a second; this is an explicit margin.
     stop_grace_period: 10s
     healthcheck:
       test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:4000/api/health']

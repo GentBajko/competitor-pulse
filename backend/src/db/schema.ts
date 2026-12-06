@@ -35,6 +35,9 @@ export const competitors = pgTable(
     /** Last good (complete) version: what the next good poll is compared against. */
     baselineVersionId: bigint('baseline_version_id', { mode: 'number' }),
     consecutiveNotFound: smallint('consecutive_not_found').notNull().default(0),
+    /** The same incomplete fields in a row (see detect.ts); capped, so a smallint is enough. */
+    incompleteSignature: text('incomplete_signature'),
+    incompleteStreak: smallint('incomplete_streak').notNull().default(0),
     /** Denormalised from polls (same transaction) so listing competitors never scans history. */
     lastPolledAt: tz('last_polled_at'),
     lastChangeAt: tz('last_change_at'),
@@ -96,7 +99,8 @@ export const polls = pgTable(
     /** True when the poll counts as a change (event is changed, removed or returned). */
     changed: boolean('changed').notNull().default(false),
   },
-  (t) => [index('polls_competitor_fetched_at_idx').on(t.competitorId, t.fetchedAt.desc())],
+  // Matches the timeline's keyset (fetched_at, id) so every page is an index range scan.
+  (t) => [index('polls_timeline_idx').on(t.competitorId, t.fetchedAt.desc(), t.id.desc())],
 );
 
 /**

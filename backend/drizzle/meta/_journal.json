@@ -36,6 +36,13 @@
       "when": 1796567275673,
       "tag": "0004_claim_lease",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796569032091,
+      "tag": "0005_incomplete_streak_and_timeline_index",
+      "breakpoints": true
     }
   ]
 }

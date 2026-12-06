@@ -117,3 +117,17 @@ export function priceKey(price: Price): string {
     ? 'free'
     : `${price.currency} ${price.amountMinor} ${price.perSeat ? 'seat' : 'flat'} ${price.period}`;
 }
+
+const CURRENCY_SYMBOL: Readonly<Record<string, string>> = { USD: '$', EUR: '€', GBP: '£' };
+const PERIOD_SHORT: Readonly<Record<Period, string>> = { month: 'mo', year: 'yr', week: 'wk' };
+
+/** One canonical rendering ("$39/mo", "€8/seat/mo", "Free"), whatever format the source sent. */
+export function formatPrice(price: Price): string {
+  if (price.kind === 'free') return 'Free';
+  const whole = Math.floor(price.amountMinor / 100).toLocaleString('en-US');
+  const cents = price.amountMinor % 100;
+  const amount = cents === 0 ? whole : `${whole}.${String(cents).padStart(2, '0')}`;
+  const symbol = CURRENCY_SYMBOL[price.currency];
+  const money = symbol ? `${symbol}${amount}` : `${price.currency} ${amount}`;
+  return `${money}${price.perSeat ? '/seat' : ''}/${PERIOD_SHORT[price.period]}`;
+}

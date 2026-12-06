@@ -31,6 +31,12 @@ describe('diffListings', () => {
     ]);
   });
 
+  it('shows prices in one canonical format, whatever the source sent', () => {
+    expect(
+      diffListings(version({ priceText: 'USD 39 per month' }), version({ priceText: '$29.00/mo' })),
+    ).toEqual([{ field: 'price', before: '$39/mo', after: '$29/mo' }]);
+  });
+
   it('ignores differences that are not changes: case, and price formatting', () => {
     expect(
       diffListings(version(), version({ title: 'ACME CRM', priceText: 'USD 39 per month' })),
@@ -67,6 +73,14 @@ describe('explainMissingSummary', () => {
     [{ status: 'unusable' as const, attempts: 1, lastError: 'empty answer' }, "couldn't use"],
   ])('%j', (summary, expected) => {
     expect(explainMissingSummary(summary, 2000)).toContain(expected);
+  });
+
+  it('does not claim a failure while the first attempt is still running (review finding)', () => {
+    const text = explainMissingSummary({ status: 'pending', attempts: 1, lastError: null }, 2000);
+    expect(text).toBe('The AI summary is being written.');
+    expect(
+      explainMissingSummary({ status: 'pending', attempts: 2, lastError: 'HTTP 502' }, 2000),
+    ).toBe('The AI summary is being written (the previous attempt failed: HTTP 502; retrying).');
   });
 
   it('returns null when there is a summary', () => {

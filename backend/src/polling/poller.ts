@@ -14,7 +14,8 @@ type Logger = {
 
 export type PollerOptions = {
   db: Db;
-  fetchListing: (id: string) => Promise<FetchOutcome>;
+  /** Must stop (resolving as failed 'deadline') when `signal` aborts. */
+  fetchListing: (id: string, signal: AbortSignal) => Promise<FetchOutcome>;
   intervalSeconds: number;
   /** Max fetches in flight. Also the most polls a crash can lose (they're re-polled next interval). */
   concurrency?: number;
@@ -51,7 +52,14 @@ export function toPollResult(
         .toSorted((a, b) => LISTING_FIELDS.indexOf(a.field) - LISTING_FIELDS.indexOf(b.field))
         .map((p) => `${p.field}:${p.problem}`)
         .join(',');
-      return { ...base, result: { outcome: 'incomplete', detail: problems } };
+      const unreadablePrice = normalized.problems.some(
+        (p) => p.field === 'price' && p.problem === 'unparseable',
+      );
+      const priceText = unreadablePrice ? normalized.fields.priceText : undefined;
+      return {
+        ...base,
+        result: { outcome: 'incomplete', detail: problems, ...(priceText ? { priceText } : {}) },
+      };
     }
     case 'invalid':
       return { ...base, result: { outcome: 'failed', detail: 'invalid_body' } };
@@ -64,6 +72,8 @@ export class Poller {
   readonly #inFlight = new Map<Promise<void>, string>();
   /** Competitors whose claim was released at shutdown: their late results are discarded. */
   readonly #abandoned = new Set<string>();
+  /** Aborts every fetch in flight; used at shutdown. */
+  readonly #shutdown = new AbortController();
   #running = false;
   #loop: Promise<void> | undefined;
   #wake: (() => void) | undefined;
@@ -89,6 +99,7 @@ export class Poller {
     await this.#loop;
     const unfinished = [...this.#inFlight.values()];
     for (const id of unfinished) this.#abandoned.add(id);
+    this.#shutdown.abort();
     await Promise.allSettled(unfinished.map((id) => releaseClaim(this.#opts.db, id)));
   }
 
@@ -134,23 +145,30 @@ export class Poller {
     });
   }
 
-  /** Resolves with the fetch outcome, or as a failed "deadline" poll if it takes too long. */
-  #withDeadline(fetch: Promise<FetchOutcome>): Promise<FetchOutcome> {
-    let timer: NodeJS.Timeout | undefined;
+  /**
+   * Runs a fetch with the poll deadline (and shutdown) as its abort signal, so a fetch that runs
+   * too long stops making requests instead of carrying on unobserved. The race also covers a
+   * fetch that ignores its signal.
+   */
+  #withDeadline(fetch: (signal: AbortSignal) => Promise<FetchOutcome>): Promise<FetchOutcome> {
+    const signal = AbortSignal.any([
+      AbortSignal.timeout(this.#opts.pollDeadlineMs),
+      this.#shutdown.signal,
+    ]);
     const deadline = new Promise<FetchOutcome>((resolve) => {
-      timer = setTimeout(
-        () => resolve({ kind: 'failed', reason: 'deadline', detail: 'deadline', attempts: 0 }),
-        this.#opts.pollDeadlineMs,
-      );
+      const onAbort = () =>
+        resolve({ kind: 'failed', reason: 'deadline', detail: 'deadline', attempts: 0 });
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
     });
-    return Promise.race([fetch, deadline]).finally(() => clearTimeout(timer));
+    return Promise.race([fetch(signal), deadline]);
   }
 
   async #pollOne(competitorId: string): Promise<void> {
     const { db, fetchListing, log, onRecorded } = this.#opts;
     const started = performance.now();
     try {
-      const outcome = await this.#withDeadline(fetchListing(competitorId));
+      const outcome = await this.#withDeadline((signal) => fetchListing(competitorId, signal));
       const result = toPollResult(
         competitorId,
         outcome,

@@ -49,6 +49,17 @@ describe('RateLimiter', () => {
     expect(times).toEqual([2000]);
   });
 
+  it('gives up waiting for a slot when the caller aborts', async () => {
+    const limiter = new RateLimiter({ requestsPerSecond: 1 });
+    await limiter.acquire();
+    const controller = new AbortController();
+    const waiting = limiter.acquire(controller.signal);
+    const rejected = expect(waiting).rejects.toThrow(/abort/i);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    await rejected;
+  });
+
   it('rejects a non-positive rate', () => {
     expect(() => new RateLimiter({ requestsPerSecond: 0 })).toThrow();
   });

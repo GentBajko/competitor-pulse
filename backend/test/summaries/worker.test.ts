@@ -8,7 +8,7 @@ import { recordPoll, TEMPLATE_REMOVED } from '../../src/polling/record.ts';
 import type { LlmResult } from '../../src/summaries/llm-client.ts';
 import type { SummaryPrompt } from '../../src/summaries/prompt.ts';
 import { llmCallsOn, reserveLlmCall } from '../../src/summaries/usage.ts';
-import { runSummaryPass } from '../../src/summaries/worker.ts';
+import { runSummaryPass, SummaryWorker } from '../../src/summaries/worker.ts';
 import { createMigratedDatabase } from '../db.ts';
 
 let db: Db;
@@ -154,6 +154,42 @@ describe('summaries', () => {
     await skipBackoff();
     await runSummaryPass({ db, summarize: llm.summarize, dailyCap: 1, log: silentLog });
     expect(await summaryOf(pollId)).toMatchObject({ status: 'cap_reached', lastError: 'HTTP 503' });
+  });
+
+  it('a job whose attempts ran out while its worker crashed is failed, not called again (review finding)', async () => {
+    const pollId = await pendingChange();
+    // As left by three claims whose workers died mid-call: attempts used, lease expired.
+    await db.update(summaries).set({ attempts: 3, nextAttemptAt: sql`now()` });
+    const llm = fakeLlm({ kind: 'ok', text: 'too late' });
+    await runSummaryPass({ db, summarize: llm.summarize, dailyCap: 10, log: silentLog });
+    expect(llm.prompts).toHaveLength(0);
+    expect(await summaryOf(pollId)).toMatchObject({ status: 'failed', attempts: 3 });
+    expect((await summaryOf(pollId))?.lastError).toContain('interrupted');
+  });
+
+  it('stop() aborts an LLM call in flight instead of waiting for it (review finding)', async () => {
+    const pollId = await pendingChange();
+    const worker = new SummaryWorker({
+      db,
+      dailyCap: 10,
+      log: silentLog,
+      idleMs: 20,
+      summarize: (_prompt, signal) =>
+        new Promise((resolve) => {
+          signal?.addEventListener('abort', () =>
+            resolve({ kind: 'error', retryable: true, detail: 'interrupted by shutdown' }),
+          );
+        }),
+    });
+    worker.start();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const started = Date.now();
+    await worker.stop();
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(await summaryOf(pollId)).toMatchObject({
+      status: 'pending',
+      lastError: 'interrupted by shutdown',
+    });
   });
 
   it('removed and returned get fixed text with no LLM call', async () => {

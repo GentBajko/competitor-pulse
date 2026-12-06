@@ -1,19 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { detectChange, type CompetitorState, type Observation } from '../../src/polling/detect.ts';
 
-const fresh: CompetitorState = {
-  availability: 'unknown',
-  baselineHash: null,
-  consecutiveNotFound: 0,
-};
-const listedA: CompetitorState = {
-  availability: 'listed',
-  baselineHash: 'A',
-  consecutiveNotFound: 0,
-};
+const quiet = { consecutiveNotFound: 0, incompleteSignature: null, incompleteStreak: 0 };
+const fresh: CompetitorState = { availability: 'unknown', baselineHash: null, ...quiet };
+const listedA: CompetitorState = { availability: 'listed', baselineHash: 'A', ...quiet };
 
 const ok = (hash: string): Observation => ({ outcome: 'ok', hash });
-const incomplete: Observation = { outcome: 'incomplete' };
+const incomplete: Observation = { outcome: 'incomplete', signature: 'tagline:missing' };
+const unreadablePrice: Observation = { outcome: 'incomplete', signature: 'price:unparseable' };
 const notFound: Observation = { outcome: 'not_found' };
 const failed: Observation = { outcome: 'failed' };
 
@@ -33,6 +27,7 @@ describe('detectChange', () => {
     expect(detectChange(fresh, ok('A'))).toEqual({
       event: 'baseline',
       compareWith: null,
+      note: null,
       state: listedA,
     });
   });
@@ -63,7 +58,7 @@ describe('detectChange', () => {
   it('marks a listed competitor removed after two not-found polls in a row', () => {
     const { events, state } = run(listedA, [notFound, notFound, notFound]);
     expect(events).toEqual([null, 'removed', null]);
-    expect(state).toEqual({ availability: 'removed', baselineHash: 'A', consecutiveNotFound: 3 });
+    expect(state).toMatchObject({ availability: 'removed', baselineHash: 'A' });
   });
 
   it('a single not-found between good polls is not a removal', () => {
@@ -80,13 +75,83 @@ describe('detectChange', () => {
     expect(run(listedA, [notFound, incomplete, notFound]).events).toEqual([null, null, null]);
   });
 
+  it('the not-found counter is bounded (it is a smallint; review finding)', () => {
+    const { state } = run(
+      fresh,
+      Array.from({ length: 40_000 }, () => notFound),
+    );
+    expect(state.consecutiveNotFound).toBeLessThanOrEqual(2);
+    expect(
+      run(
+        listedA,
+        Array.from({ length: 40_000 }, () => notFound),
+      ).state.consecutiveNotFound,
+    ).toBeLessThanOrEqual(2);
+  });
+
+  it('the same field incomplete in 3 polls in a row is a change (D1), reported once', () => {
+    const { events } = run(listedA, [
+      unreadablePrice,
+      unreadablePrice,
+      unreadablePrice,
+      unreadablePrice,
+    ]);
+    expect(events).toEqual([null, null, 'changed', null]);
+    expect(
+      detectChange(run(listedA, [unreadablePrice, unreadablePrice]).state, unreadablePrice),
+    ).toMatchObject({
+      event: 'changed',
+      compareWith: 'A',
+      note: 'incomplete_confirmed',
+    });
+  });
+
+  it('a streak needs the same problem each time, with nothing else in between', () => {
+    expect(
+      run(listedA, [unreadablePrice, incomplete, unreadablePrice, unreadablePrice]).events,
+    ).toEqual([null, null, null, null]);
+    expect(
+      run(listedA, [unreadablePrice, ok('A'), unreadablePrice, unreadablePrice]).events,
+    ).toEqual([null, null, null, null]);
+    expect(
+      run(listedA, [unreadablePrice, notFound, unreadablePrice, unreadablePrice]).events,
+    ).toEqual([null, null, null, null]);
+    expect(
+      run(listedA, [unreadablePrice, failed, unreadablePrice, unreadablePrice]).events,
+    ).toEqual([null, null, null, 'changed']);
+  });
+
+  it('after a confirmed incomplete change, the next good poll is a change even if it matches the baseline', () => {
+    const confirmed = run(listedA, [unreadablePrice, unreadablePrice, unreadablePrice]).state;
+    expect(detectChange(confirmed, ok('A'))).toMatchObject({
+      event: 'changed',
+      compareWith: 'A',
+      note: 'complete_again',
+    });
+    expect(detectChange(confirmed, ok('B'))).toMatchObject({
+      event: 'changed',
+      compareWith: 'A',
+      note: 'complete_again',
+    });
+    expect(run(confirmed, [ok('A'), ok('A')]).events).toEqual(['changed', null]);
+  });
+
+  it('an incomplete streak without a baseline is not a change', () => {
+    expect(run(fresh, [unreadablePrice, unreadablePrice, unreadablePrice]).events).toEqual([
+      null,
+      null,
+      null,
+    ]);
+  });
+
   it('a removed competitor that comes back is "returned", compared with its last good version', () => {
     const removed: CompetitorState = {
       availability: 'removed',
       baselineHash: 'A',
+      ...quiet,
       consecutiveNotFound: 2,
     };
-    expect(detectChange(removed, ok('A'))).toEqual({
+    expect(detectChange(removed, ok('A'))).toMatchObject({
       event: 'returned',
       compareWith: 'A',
       state: listedA,
@@ -98,6 +163,7 @@ describe('detectChange', () => {
     const removed: CompetitorState = {
       availability: 'removed',
       baselineHash: 'A',
+      ...quiet,
       consecutiveNotFound: 2,
     };
     expect(run(removed, [incomplete, ok('B')]).events).toEqual(['returned', 'changed']);

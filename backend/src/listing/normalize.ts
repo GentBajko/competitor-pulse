@@ -17,7 +17,10 @@ export type Listing = {
   description: string;
 };
 
-export type FieldProblem = { field: ListingField; problem: 'missing' | 'unparseable' };
+export type FieldProblem = { field: ListingField; problem: 'missing' | 'unparseable' | 'too_long' };
+
+/** Longest field we store or send to the LLM; real listings are far shorter. */
+export const MAX_FIELD_CHARS = 5000;
 
 export type NormalizeResult =
   | { status: 'complete'; listing: Listing; hash: string }
@@ -40,6 +43,8 @@ function readText(value: unknown): string | null {
   const clean = cleanText(value);
   return clean === '' ? null : clean;
 }
+
+const tooLong = (text: string | null): boolean => text !== null && text.length > MAX_FIELD_CHARS;
 
 export function hashListing(listing: Listing): string {
   const key = JSON.stringify([
@@ -78,8 +83,20 @@ export function normalizeListing(body: unknown): NormalizeResult {
     problems.push({ field: 'price', problem: 'missing' });
   }
   if (description === null) problems.push({ field: 'description', problem: 'missing' });
-
-  if (title === null || tagline === null || description === null || price === null) {
+  for (const [field, text] of [
+    ['title', title],
+    ['tagline', tagline],
+    ['description', description],
+  ] as const) {
+    if (tooLong(text)) problems.push({ field, problem: 'too_long' });
+  }
+  if (
+    problems.length > 0 ||
+    title === null ||
+    tagline === null ||
+    description === null ||
+    price === null
+  ) {
     const fields: Partial<Record<'title' | 'tagline' | 'priceText' | 'description', string>> = {};
     if (title !== null) fields.title = title;
     if (tagline !== null) fields.tagline = tagline;

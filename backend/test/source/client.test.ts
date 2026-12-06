@@ -148,6 +148,15 @@ describe('createSourceClient().fetchListing', () => {
     });
   });
 
+  it('refuses an oversized body without retrying (review finding)', async () => {
+    const src = await fakeSource(json(200, { ...listing, description: 'x'.repeat(2_000_000) }));
+    await expect(client(src.baseUrl).sourceClient.fetchListing('acme-crm')).resolves.toMatchObject({
+      kind: 'failed',
+      reason: 'too_large',
+      attempts: 1,
+    });
+  });
+
   it('does not retry other 4xx statuses', async () => {
     const src = await fakeSource(json(403, { error: 'forbidden' }));
     await expect(client(src.baseUrl).sourceClient.fetchListing('acme-crm')).resolves.toMatchObject({
@@ -172,6 +181,22 @@ describe('createSourceClient().fetchListing', () => {
     await expect(second).resolves.toMatchObject({ kind: 'ok', attempts: 1 });
     const [rateLimited, ...after] = src.hits;
     for (const hit of after) expect(hit.at - (rateLimited?.at ?? 0)).toBeGreaterThanOrEqual(950);
+  });
+
+  it('stops at once, without further requests, when its signal is aborted (review finding)', async () => {
+    const src = await fakeSource(json(503, { error: 'service_unavailable' }), hang);
+    const { sourceClient } = client(src.baseUrl, {
+      timeoutMs: 5000,
+      maxRetries: 5,
+      backoffBaseMs: 300,
+    });
+    const started = Date.now();
+    const outcome = await sourceClient.fetchListing('acme-crm', AbortSignal.timeout(400));
+    expect(outcome).toMatchObject({ kind: 'failed', reason: 'deadline' });
+    expect(Date.now() - started).toBeLessThan(1000);
+    const hitsAtAbort = src.hits.length;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(src.hits.length).toBe(hitsAtAbort);
   });
 
   it('gives up as rate_limited when 429s keep coming', async () => {

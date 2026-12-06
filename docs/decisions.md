@@ -21,9 +21,9 @@ A poll is **changed** when the competitor's canonical listing differs from its *
 - versions whose content is identical
 - the first successful poll, which is the baseline
 - failed polls (5xx, no response, 429, invalid body): stored for the history, never compared
-- incomplete responses (a field missing, `null` or `""`): stored with the missing field named, never compared. If the same field is missing in **3 consecutive polls**, we accept it as a real removal.
+- incomplete responses (a field missing, `null` or `""`): stored with the missing field named, never compared. If the same fields are incomplete in **3 consecutive polls**, that counts as a real change, and it's summarised with fixed text naming the field, its last good value and, for an unreadable price, what the listing shows now (e.g. "Contact sales"). The first good poll after that is a change too, even if it matches the old version. (Implemented after the final review; it was documented but missing before.)
 
-**Flip-flops** (A→B→A) are real changes. Repeated transitions will reuse an earlier summary instead of spending another LLM call (details in the LLM decision).
+**Flip-flops** (A→B→A) are real changes, and each one is summarised. Reusing the earlier summary for a repeated transition would save LLM calls, but is not implemented (see the README's "Left out").
 
 **Why:**
 - Canonicalisation maps 2,580 noisy responses onto exactly one value per version (31 of 31).
@@ -109,7 +109,7 @@ Vitest with Testcontainers: one `postgres:18-alpine` container per test run (the
 - Only `title`, `tagline`, `price` and `description` are read.
 - Text is cleaned for display: entities decoded, NFKC, whitespace collapsed, trimmed. It is case-folded only for comparison.
 - The price is parsed into `{amount in minor units, currency, per-seat, period}` or `free`. The parser accepts `$`, `€` and `£` symbols or ISO codes, before or after the amount; the periods mo, month, monthly, yr, year, annual(ly) and week; and the units seat, user and member. It also accepts the structured `{amount, currency, period}` shape from the fixture format.
-- The hash is the SHA-256 of `[normalisation version, title, tagline, price key, description]` in comparison form. Bumping the version means old and new hashes are never compared.
+- The hash is the SHA-256 of `[normalisation version, title, tagline, price key, description]` in comparison form. Note: bumping the version changes every hash, so it needs a re-baselining step (recompute stored hashes, or treat the next poll as a silent baseline). That step isn't built; without it, every competitor would report one false change.
 - A field that is missing, `null`, empty, whitespace-only or the wrong type makes the listing `incomplete`, and so does a price that doesn't parse (e.g. "Contact sales", or "$39" with no period). An incomplete listing keeps what could be read, for display, but has no hash.
 - A body that isn't a JSON object is `invalid`.
 
@@ -137,7 +137,7 @@ At 6,000 competitors every 15 minutes, 90 days is about 52M poll rows, roughly 5
 
 **Scheduling.**
 - The database drives it. Each loop claims due competitors oldest-first, with `FOR UPDATE SKIP LOCKED`, and pushes `next_poll_at` a full interval ahead **in the same statement, before fetching**.
-- Several pollers (processes or replicas) never get the same competitor. A crash or restart can lose at most the claimed polls, which are re-polled next interval, and can never double-poll.
+- Several pollers (processes or replicas) never get the same competitor. A crash or restart can lose at most the claimed polls, which are re-polled next interval, and can never double-poll. Caveat: the rate limiter is per process, so running N pollers needs each one set to 1/N of the source's limit, or a shared limiter (e.g. a token bucket in Postgres). That isn't built.
 - Under overload, everyone falls behind evenly, because the most overdue are always claimed first.
 - Up to 16 fetches are in flight at a time; the shared rate limiter does the pacing. (Amended by D14: a claim is also a 60 s lease, so a competitor is never polled while its previous fetch is running.)
 - The next poll is due an interval after it was **claimed**, not after it was due. So a backlog doesn't turn into a catch-up storm.
@@ -248,3 +248,19 @@ Routing is about 15 lines over the History API instead of a router library, sinc
 **Third run:** the same 11 events, which were the only real ones; 0 overlapping fetches; 0 out-of-order commits; shutdown to polling again in 0.6 s, with no stuck claims.
 
 **Not covered by the run:** garbage LLM answers (the mock can't produce them) and OpenRouter's error-in-a-200 responses. Both are covered by unit tests against a fake server.
+
+## D15. Final review fixes
+
+*2026-12-06.* An independent review of the whole codebase found these; each was fixed test-first.
+- **Counter overflow.** The not-found counter grew without limit on a smallint, so after 32,767 not-found polls (about 23 days at 60 s) every poll of an unknown or removed id would have failed to save. It is now capped.
+- **D1's three-poll rule was never implemented.** A price turning into "Contact sales", or a tagline being dropped, would have gone unreported forever. It is implemented now (see D1).
+- **A misleading reason.** "Attempt 1 failed" was shown while attempt 1 was still running. Only a recorded error now produces a "failed" sentence.
+- **Wrong reason on a return.** A return with no earlier good version was reported as "AI service failed". It now gets fixed text.
+- **Uncapped retries after a crash.** A summary job could be retried past 3 attempts if its workers kept dying mid-call. The claim now enforces the limit, and exhausted jobs are marked failed.
+- **Cancellation.**
+  - A poll past its deadline now aborts its fetch, including waits for the rate limiter, backoff and 429 pauses. It no longer keeps using source requests unobserved.
+  - Shutdown aborts both fetches and LLM calls, so it stays well inside the 10 s stop grace.
+- **Pagination index.** The timeline index is now `(competitor_id, fetched_at desc, id desc)`, and the cursor predicate is written so Postgres can use it for both keys.
+- **Size limits.** Bodies over 1M characters are refused, and fields over 5,000 characters make the listing incomplete, so huge text is never stored or sent to the LLM.
+- **Canonical prices.** Prices are shown, and sent in diffs, in one format (`$39/mo`), whatever format the source sent (previously e.g. `"$39 / month" → "$29.00/mo"`).
+- **Docs.** Corrected three claims: multiple pollers need a shared or split rate limit; a normalisation-version bump needs re-baselining; flip-flop summary reuse isn't built.

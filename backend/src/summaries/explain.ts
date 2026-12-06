@@ -10,9 +10,10 @@ export function explainMissingSummary(summary: SummaryState, dailyCap: number): 
     case 'ready':
       return null;
     case 'pending':
-      return summary.attempts === 0
+      // attempts counts the one in progress too, so only lastError says something failed.
+      return summary.lastError === null
         ? 'The AI summary is being written.'
-        : `The AI summary is being written (attempt ${summary.attempts} failed${summary.lastError ? `: ${summary.lastError}` : ''}; retrying).`;
+        : `The AI summary is being written (the previous attempt failed: ${summary.lastError}; retrying).`;
     case 'cap_reached':
       return `No AI summary: the daily limit of ${dailyCap} AI calls was reached before this change could be summarised${summary.lastError ? ` (earlier attempts failed: ${summary.lastError})` : ''}.`;
     case 'failed':

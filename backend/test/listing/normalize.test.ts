@@ -171,6 +171,14 @@ describe('normalizeListing', () => {
       expect(result.problems).toEqual([{ field, problem: 'missing' }]);
     });
 
+    it('marks an absurdly long field incomplete instead of storing it (review finding)', () => {
+      const result = normalizeListing({ ...base, description: 'x '.repeat(10_000) });
+      expect(result).toMatchObject({
+        status: 'incomplete',
+        problems: [{ field: 'description', problem: 'too_long' }],
+      });
+    });
+
     it('marks an unparseable price incomplete, keeping its text', () => {
       const result = normalizeListing({ ...base, price: 'Contact sales' });
       expect(result).toMatchObject({
@@ -187,4 +195,23 @@ describe('normalizeListing', () => {
       expect(normalizeListing(body).status).toBe('invalid');
     },
   );
+});
+
+describe('formatPrice: one canonical rendering for display and diffs', () => {
+  it.each([
+    ['USD 39 per month', '$39/mo'],
+    ['$39.00/mo', '$39/mo'],
+    ['€8 / seat / month', '€8/seat/mo'],
+    ['EUR 96 per year', '€96/yr'],
+    ['$1,299.50/yr', '$1,299.50/yr'],
+    ['GBP 5 per week', '£5/wk'],
+    ['CHF 20 per month', 'CHF 20/mo'],
+    ['Free forever', 'Free'],
+    ['$0/mo', 'Free'],
+  ])('%s → %s', async (raw, expected) => {
+    const { formatPrice } = await import('../../src/listing/price.ts');
+    const price = parsePrice(cleanText(raw));
+    if (!price) throw new Error(`fixture ${raw} should parse`);
+    expect(formatPrice(price)).toBe(expected);
+  });
 });

@@ -60,7 +60,8 @@ function cleanAnswer(raw: string): string {
 export function createLlmClient(options: LlmClientOptions) {
   const url = `${options.baseUrl}/chat/completions`;
 
-  async function summarize(prompt: SummaryPrompt): Promise<LlmResult> {
+  /** `signal` interrupts the call (shutdown); the result is then a retryable error. */
+  async function summarize(prompt: SummaryPrompt, signal?: AbortSignal): Promise<LlmResult> {
     let response: Response;
     let raw: string;
     try {
@@ -76,10 +77,14 @@ export function createLlmClient(options: LlmClientOptions) {
           max_tokens: 200,
           temperature: 0.2,
         }),
-        signal: AbortSignal.timeout(options.timeoutMs),
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs)])
+          : AbortSignal.timeout(options.timeoutMs),
       });
       raw = await response.text();
     } catch (error) {
+      if (signal?.aborted)
+        return { kind: 'error', retryable: true, detail: 'interrupted by shutdown' };
       if (error instanceof Error && error.name === 'TimeoutError') {
         return { kind: 'error', retryable: true, detail: 'timeout' };
       }

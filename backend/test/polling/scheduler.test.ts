@@ -87,7 +87,11 @@ describe('toPollResult', () => {
         body: { title: 'T', tagline: '', price: 'Contact sales', description: 'D' },
         attempts: 1,
       },
-      { outcome: 'incomplete', detail: 'tagline:missing,price:unparseable' },
+      {
+        outcome: 'incomplete',
+        detail: 'tagline:missing,price:unparseable',
+        priceText: 'Contact sales',
+      },
     ],
   ])('maps %j', (outcome, expected) => {
     expect(toPollResult('x', outcome, at, 5).result).toEqual(expected);

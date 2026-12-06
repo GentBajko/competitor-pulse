@@ -5,6 +5,7 @@ import { alias } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 import type { Db } from '../db/client.ts';
 import { competitors, listingVersions, polls, summaries } from '../db/schema.ts';
+import { formatPrice } from '../listing/price.ts';
 import { diffListings } from '../summaries/diff.ts';
 import { explainMissingSummary } from '../summaries/explain.ts';
 
@@ -74,7 +75,10 @@ const current = alias(listingVersions, 'current');
 const previous = alias(listingVersions, 'previous');
 function formatDetail(detail: string | null): string {
   // "price:unparseable,description:missing" -> "price unparseable, description missing"
-  return (detail ?? 'unknown reason').replaceAll(':', ' ').replaceAll(',', ', ');
+  return (detail ?? 'unknown reason')
+    .replaceAll(':', ' ')
+    .replaceAll('_', ' ')
+    .replaceAll(',', ', ');
 }
 
 export async function competitorExists(db: Db, id: string): Promise<boolean> {
@@ -127,7 +131,8 @@ export async function listSnapshots(
       and(
         eq(polls.competitorId, competitorId),
         options.before
-          ? sql`(${polls.fetchedAt}, ${polls.id}) < (${new Date(options.before.t)}, ${options.before.id})`
+          ? // Spelled out (not a row comparison) so Postgres uses polls_timeline_idx for both keys.
+            sql`(${polls.fetchedAt} < ${new Date(options.before.t)} or (${polls.fetchedAt} = ${new Date(options.before.t)} and ${polls.id} < ${options.before.id}))`
           : undefined,
       ),
     )
@@ -150,7 +155,7 @@ export async function listSnapshots(
       fetchedAt: row.fetchedAt.toISOString(),
       title: listing?.title ?? null,
       tagline: listing?.tagline ?? null,
-      price: listing?.priceText ?? null,
+      price: listing ? formatPrice(listing.price) : null,
       description: listing?.description ?? null,
       changed: row.changed,
       summary,
