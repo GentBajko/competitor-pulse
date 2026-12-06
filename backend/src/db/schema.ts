@@ -1,6 +1,8 @@
+import { sql } from 'drizzle-orm';
 import {
   bigint,
   boolean,
+  date,
   index,
   integer,
   jsonb,
@@ -89,3 +91,49 @@ export const polls = pgTable(
   },
   (t) => [index('polls_competitor_fetched_at_idx').on(t.competitorId, t.fetchedAt.desc())],
 );
+
+/**
+ * pending: waiting for the summary worker. ready: has text. failed: the LLM call failed
+ * SUMMARY_MAX_ATTEMPTS times. unusable: the LLM answered but the answer wasn't usable.
+ * cap_reached: the daily LLM cap was used up; never backfilled.
+ */
+export const summaryStatus = pgEnum('summary_status', [
+  'pending',
+  'ready',
+  'failed',
+  'unusable',
+  'cap_reached',
+]);
+/** llm: written by the model. template: fixed text for removed/returned, no LLM call. */
+export const summarySource = pgEnum('summary_source', ['llm', 'template']);
+
+/** One per poll that counts as a change. Written after the poll is saved, never before. */
+export const summaries = pgTable(
+  'summaries',
+  {
+    pollId: bigint('poll_id', { mode: 'number' })
+      .primaryKey()
+      .references(() => polls.id, { onDelete: 'cascade' }),
+    status: summaryStatus('status').notNull(),
+    source: summarySource('source').notNull(),
+    text: text('text'),
+    attempts: smallint('attempts').notNull().default(0),
+    /** Why the last attempt didn't produce a summary, e.g. "timeout" or "HTTP 502". */
+    lastError: text('last_error'),
+    /** When the worker may (re)try; also a lease, so a crashed worker's job is picked up again. */
+    nextAttemptAt: tz('next_attempt_at').notNull().defaultNow(),
+    createdAt: tz('created_at').notNull().defaultNow(),
+    updatedAt: tz('updated_at').notNull().defaultNow(),
+  },
+  (t) => [
+    index('summaries_pending_idx')
+      .on(t.nextAttemptAt)
+      .where(sql`${t.status} = 'pending'`),
+  ],
+);
+
+/** LLM calls per UTC day, retries included; incremented atomically against the cap. */
+export const llmUsage = pgTable('llm_usage', {
+  day: date('day', { mode: 'string' }).primaryKey(),
+  calls: integer('calls').notNull(),
+});

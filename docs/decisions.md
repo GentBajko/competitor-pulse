@@ -149,3 +149,39 @@ At 6,000 competitors every 15 minutes, 90 days is about 52M poll rows, roughly 5
 **Left out:**
 - Pruning polls older than the retention window. At this scale, partitioning `polls` by month and dropping old partitions would be the way to do it.
 - Running the poller separately from the API process. It's the same code; it would only need a flag.
+
+## D12. LLM summaries
+
+*Decided 2026-12-06.*
+
+**A poll is never lost because of the LLM.**
+- The poll transaction saves the change together with a `summaries` row in `pending` state.
+- A separate `SummaryWorker` writes the summary afterwards. It claims pending rows with `FOR UPDATE SKIP LOCKED` and a 2-minute lease, so a crashed worker's job is picked up again.
+- A slow, failing or capped LLM therefore can't delay or drop a poll. The worst case is a change without a summary, with the reason recorded.
+
+**Removed and returned** get fixed text in the poll transaction and no LLM call. A return whose content also differs from the last good version goes to the LLM like any other change.
+
+**Only the diff is sent:** the changed fields, before and after, using the same notion of "changed" as the hash. The diff goes first in the last user message, where the mock echoes it, followed by the competitor's name. The full listing is never sent.
+
+**Provider.** The client speaks the OpenAI chat-completions protocol, so the mock is the default, and OpenRouter or any other compatible provider works by setting `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL`. The answer is validated:
+- An empty answer, a cut-off one (`finish_reason: length`), an answer over 600 characters, one with no words, a body that isn't JSON or a response of the wrong shape is **unusable**: stored with the reason, never retried.
+- Errors reported inside a 200, which OpenRouter does, are treated as errors, not answers.
+
+**Cap.**
+- `LLM_DAILY_CAP` counts calls per UTC day, **retries included**. It's an atomic `insert … on conflict do update … where calls < cap` on `llm_usage`, so concurrent workers and replicas can't overshoot it.
+- When the cap is used up the change is marked `cap_reached`, for good: we don't backfill tomorrow, so tomorrow's budget goes to tomorrow's changes.
+- A cap of 0 turns summaries off.
+
+**Failures.**
+- Timeouts, network errors, 408, 429 and 5xx are retried: **3 calls in total**, with 10 s and then 40 s between them. After that the summary is `failed`.
+- Other 4xx (bad key, unknown model) fail at once, because retrying can't fix them and would only burn the cap.
+- The per-call timeout is `LLM_TIMEOUT_MS`.
+
+**What the user sees.** The diff is always available, computed from the two stored versions. When there is no summary, `explainMissingSummary` gives one sentence for each status: being written, cap reached, failed N times with the last error, or unusable answer.
+
+**Live check with the mock:** the first 4 calls were set to fail and the cap to 8. Failures were retried and recovered, exactly 8 calls were counted (4 failed + 4 succeeded, matching the mock's count of 4 successes), and later changes were marked `cap_reached`.
+
+**Considered instead:**
+- Summarising inside the poll transaction: an LLM outage would stall polling.
+- Backfilling capped changes the next day: it would eat the next day's budget with stale changes.
+- Retrying garbage answers: the same prompt usually yields the same garbage, and every retry costs a call against the cap.

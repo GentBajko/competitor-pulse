@@ -3,7 +3,7 @@
 // for the duration, so two writers for the same competitor can't interleave.
 import { and, eq } from 'drizzle-orm';
 import type { Db } from '../db/client.ts';
-import { competitors, listingVersions, polls } from '../db/schema.ts';
+import { competitors, listingVersions, polls, summaries } from '../db/schema.ts';
 import type { Listing } from '../listing/normalize.ts';
 import { detectChange, isChange, type Observation, type PollEvent } from './detect.ts';
 
@@ -41,6 +41,39 @@ async function upsertVersion(tx: Tx, competitorId: string, listing: Listing, has
     .where(and(eq(listingVersions.competitorId, competitorId), eq(listingVersions.hash, hash)));
   if (!existing) throw new Error(`listing version ${competitorId}/${hash} vanished`);
   return existing.id;
+}
+
+export const TEMPLATE_REMOVED = 'Listing removed: the source answered "not found" twice in a row.';
+export const TEMPLATE_RETURNED_SAME =
+  'Listing is back on the source, with the same content as before.';
+export const TEMPLATE_RETURNED_INCOMPLETE =
+  'Listing is back on the source. Its first response was incomplete, so the content is compared on the next good poll.';
+
+/**
+ * Every change gets a summary row in the same transaction as the poll. Removed/returned get a
+ * fixed text now (no LLM call); content changes are left pending for the summary worker, so
+ * the poll is safely saved whatever happens to the LLM later.
+ */
+function initialSummary(
+  event: PollEvent | null,
+  versionId: number | null,
+  previousVersionId: number | null,
+): { status: 'ready' | 'pending'; source: 'template' | 'llm'; text: string | null } | null {
+  switch (event) {
+    case 'changed':
+      return { status: 'pending', source: 'llm', text: null };
+    case 'removed':
+      return { status: 'ready', source: 'template', text: TEMPLATE_REMOVED };
+    case 'returned':
+      if (versionId === null)
+        return { status: 'ready', source: 'template', text: TEMPLATE_RETURNED_INCOMPLETE };
+      if (versionId === previousVersionId)
+        return { status: 'ready', source: 'template', text: TEMPLATE_RETURNED_SAME };
+      return { status: 'pending', source: 'llm', text: null };
+    case 'baseline':
+    case null:
+      return null;
+  }
 }
 
 /** Returns null when the competitor no longer exists (deleted while its fetch was in flight). */
@@ -93,6 +126,9 @@ export async function recordPoll(db: Db, poll: PollResult): Promise<RecordedPoll
       })
       .returning({ id: polls.id });
     if (!inserted) throw new Error('poll insert returned no row');
+
+    const summary = initialSummary(detection.event, versionId, previousVersionId);
+    if (summary) await tx.insert(summaries).values({ pollId: inserted.id, ...summary });
 
     await tx
       .update(competitors)

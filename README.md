@@ -48,7 +48,15 @@ SOURCE_BASE_URL=http://host.docker.internal:5002 docker compose up
 
 `host.docker.internal` resolves to the host on Linux too, because the compose file maps it. The provided `listing-source` and `mock-llm` containers still start, but the app doesn't use them.
 
-To use a real OpenAI-compatible provider, set `LLM_BASE_URL` (for example `https://api.openai.com/v1`), `LLM_API_KEY` and `LLM_MODEL`.
+### LLM
+
+The default is the provided mock LLM. Its "summaries" just echo the start of the diff it was sent, which is enough to see the pipeline working. For real summaries, point the app at any OpenAI-compatible provider. For example, with OpenRouter:
+
+```bash
+LLM_BASE_URL=https://openrouter.ai/api/v1 LLM_API_KEY=sk-or-... LLM_MODEL=openai/gpt-4o-mini docker compose up
+```
+
+Only the diff (changed fields, before and after) is sent to the model. Calls are capped by `LLM_DAILY_CAP` per UTC day, with retries counted. A change that gets no summary still shows its diff and a sentence saying why.
 
 ## Development
 

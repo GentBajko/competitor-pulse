@@ -6,6 +6,8 @@ import { runMigrations } from './db/migrate.ts';
 import { buildApp } from './http/app.ts';
 import { Poller } from './polling/poller.ts';
 import { createSource } from './source/index.ts';
+import { createLlmClient } from './summaries/llm-client.ts';
+import { SummaryWorker } from './summaries/worker.ts';
 
 const FRONTEND_DIST = fileURLToPath(new URL('../../frontend/dist/', import.meta.url));
 
@@ -55,11 +57,20 @@ const poller = new Poller({
 poller.start();
 app.log.info({ intervalSeconds: config.source.pollIntervalSeconds }, 'poller started');
 
+// Summaries run separately from polling: a slow or failing LLM can't hold up or lose a poll.
+const llm = createLlmClient(config.llm);
+const summaryWorker = new SummaryWorker({
+  db,
+  summarize: (prompt) => llm.summarize(prompt),
+  dailyCap: config.llm.dailyCap,
+  log: app.log,
+});
+summaryWorker.start();
+
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
     app.log.info({ signal }, 'shutting down');
-    void poller
-      .stop()
+    void Promise.all([poller.stop(), summaryWorker.stop()])
       .then(() => app.close())
       .then(() => pool.end())
       .then(() => process.exit(0));
