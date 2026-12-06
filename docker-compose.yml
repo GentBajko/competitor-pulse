@@ -85,6 +85,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # Time between SIGTERM and SIGKILL. Shutdown itself takes well under a second (the poller
+    # releases its claims instead of waiting for slow fetches); this is just an explicit margin.
+    stop_grace_period: 10s
     healthcheck:
       test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:4000/api/health']
       interval: 5s

@@ -28,6 +28,8 @@ export const competitors = pgTable(
     createdAt: tz('created_at').notNull().defaultNow(),
     // Scheduling: due when next_poll_at <= now(); bumped when a poller claims the competitor.
     nextPollAt: tz('next_poll_at').notNull().defaultNow(),
+    /** Set while a poller is fetching this competitor; cleared when the poll is saved. */
+    claimedUntil: tz('claimed_until'),
     // Change-detection state, updated in the same transaction as each poll.
     availability: availability('availability').notNull().default('unknown'),
     /** Last good (complete) version: what the next good poll is compared against. */

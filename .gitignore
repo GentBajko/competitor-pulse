@@ -4,3 +4,4 @@ coverage/
 *.log
 .env
 .serena/
+.chaos-out/

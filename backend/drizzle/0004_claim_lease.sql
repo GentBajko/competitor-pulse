@@ -1,0 +1,1 @@
+ALTER TABLE "competitors" ADD COLUMN "claimed_until" timestamp with time zone;

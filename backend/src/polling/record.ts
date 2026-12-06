@@ -137,6 +137,7 @@ export async function recordPoll(db: Db, poll: PollResult): Promise<RecordedPoll
         consecutiveNotFound: detection.state.consecutiveNotFound,
         baselineVersionId: versionId ?? current.baselineVersionId,
         lastPolledAt: poll.fetchedAt,
+        claimedUntil: null,
         ...(isChange(detection.event) ? { lastChangeAt: poll.fetchedAt } : {}),
       })
       .where(eq(competitors.id, poll.competitorId));

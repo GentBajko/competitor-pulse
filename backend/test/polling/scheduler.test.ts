@@ -138,6 +138,93 @@ describe('Poller', () => {
     expect(acme.length).toBeLessThanOrEqual(6);
   });
 
+  it('never polls a competitor again while its previous fetch is still running', async () => {
+    // Found by the chaos run: a fetch slower than the interval (slow source, hang + retries)
+    // let the competitor be claimed again mid-fetch, so two fetches could commit out of order.
+    await addDue([['slow', 0]]);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let fetches = 0;
+    const fetchListing = async (): Promise<FetchOutcome> => {
+      fetches++;
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      inFlight--;
+      return {
+        kind: 'ok',
+        attempts: 1,
+        body: { title: 'T', tagline: 't', price: '$1/mo', description: 'd' },
+      };
+    };
+    const poller = new Poller({
+      db,
+      fetchListing,
+      intervalSeconds: 0.2,
+      idleMs: 20,
+      log: silentLog,
+    });
+    poller.start();
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await poller.stop();
+    expect(maxInFlight).toBe(1);
+    expect(fetches).toBeGreaterThanOrEqual(2);
+  });
+
+  it('releases the claims of fetches still running at shutdown, so a restart polls them at once', async () => {
+    await addDue([['stuck', 0]]);
+    const poller = new Poller({
+      db,
+      fetchListing: () => new Promise<FetchOutcome>(() => undefined), // never finishes
+      intervalSeconds: 0.1,
+      idleMs: 20,
+      log: silentLog,
+    });
+    poller.start();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // Found by the chaos run: Docker SIGKILLs a container a few seconds after SIGTERM, so
+    // shutdown must release claims at once, not after waiting for slow fetches.
+    const started = Date.now();
+    await poller.stop();
+    expect(Date.now() - started).toBeLessThan(500);
+    await new Promise((resolve) => setTimeout(resolve, 150)); // now due again
+    expect(await claimDue(db, 10, 60)).toEqual(['stuck']);
+  });
+
+  it('gives up on a fetch that outlives its deadline: recorded as failed, so it never outlives the claim', async () => {
+    await addDue([['hung', 0]]);
+    const poller = new Poller({
+      db,
+      fetchListing: () => new Promise<FetchOutcome>(() => undefined),
+      intervalSeconds: 60,
+      idleMs: 20,
+      pollDeadlineMs: 200,
+      log: silentLog,
+    });
+    poller.start();
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await poller.stop();
+    const rows = await db.select().from(polls).where(eq(polls.competitorId, 'hung'));
+    expect(rows).toMatchObject([{ outcome: 'failed', detail: 'deadline' }]);
+    const [state] = await db.select().from(competitors).where(eq(competitors.id, 'hung'));
+    expect(state?.claimedUntil).toBeNull();
+  });
+
+  it('the claim lease outlasts the poll deadline', async () => {
+    const { CLAIM_LEASE_SECONDS, POLL_DEADLINE_MS } = await import('../../src/polling/claim.ts');
+    expect(CLAIM_LEASE_SECONDS).toBeLessThanOrEqual(60);
+    expect(POLL_DEADLINE_MS).toBeLessThan(CLAIM_LEASE_SECONDS * 1000);
+  });
+
+  it('a claim left behind by a crashed poller expires, so the competitor is polled again', async () => {
+    await addDue([['crashed', 0]]);
+    expect(await claimDue(db, 10, 0.1)).toEqual(['crashed']);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(await claimDue(db, 10, 0.1)).toEqual([]); // still held by the "crashed" claim
+    await db.update(competitors).set({ claimedUntil: sql`now() - interval '1 second'` });
+    expect(await claimDue(db, 10, 0.1)).toEqual(['crashed']);
+  });
+
   it('survives a fetch that throws, records nothing for it, and stop() returns', async () => {
     const poller = new Poller({
       db,

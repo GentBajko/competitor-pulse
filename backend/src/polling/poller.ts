@@ -4,7 +4,7 @@
 import type { Db } from '../db/client.ts';
 import { LISTING_FIELDS, normalizeListing } from '../listing/normalize.ts';
 import type { FetchOutcome } from '../source/client.ts';
-import { claimDue } from './claim.ts';
+import { claimDue, POLL_DEADLINE_MS, releaseClaim } from './claim.ts';
 import { recordPoll, type PollResult, type RecordedPoll } from './record.ts';
 
 type Logger = {
@@ -20,6 +20,8 @@ export type PollerOptions = {
   concurrency?: number;
   /** How long to wait before looking again when nothing is due. */
   idleMs?: number;
+  /** A fetch still running after this is recorded as failed ("deadline"). */
+  pollDeadlineMs?: number;
   log: Logger;
   onRecorded?: (poll: RecordedPoll & { competitorId: string }) => void;
 };
@@ -58,13 +60,16 @@ export function toPollResult(
 
 export class Poller {
   readonly #opts: Required<Omit<PollerOptions, 'onRecorded'>> & Pick<PollerOptions, 'onRecorded'>;
-  readonly #inFlight = new Set<Promise<void>>();
+  /** In-flight polls and the competitor each one is fetching. */
+  readonly #inFlight = new Map<Promise<void>, string>();
+  /** Competitors whose claim was released at shutdown: their late results are discarded. */
+  readonly #abandoned = new Set<string>();
   #running = false;
   #loop: Promise<void> | undefined;
   #wake: (() => void) | undefined;
 
   constructor(options: PollerOptions) {
-    this.#opts = { concurrency: 16, idleMs: 1000, ...options };
+    this.#opts = { concurrency: 16, idleMs: 1000, pollDeadlineMs: POLL_DEADLINE_MS, ...options };
   }
 
   start(): void {
@@ -73,15 +78,18 @@ export class Poller {
     this.#loop = this.#run();
   }
 
-  /** Stops claiming new work and waits up to graceMs for in-flight polls to be saved. */
-  async stop(graceMs = 5000): Promise<void> {
+  /**
+   * Stops claiming new work and releases the claims of polls still in flight, at once: the
+   * container may be SIGKILLed seconds after SIGTERM. Their results are discarded; the next
+   * process polls those competitors straight away.
+   */
+  async stop(): Promise<void> {
     this.#running = false;
     this.#wake?.();
     await this.#loop;
-    await Promise.race([
-      Promise.allSettled([...this.#inFlight]),
-      new Promise((resolve) => setTimeout(resolve, graceMs)),
-    ]);
+    const unfinished = [...this.#inFlight.values()];
+    for (const id of unfinished) this.#abandoned.add(id);
+    await Promise.allSettled(unfinished.map((id) => releaseClaim(this.#opts.db, id)));
   }
 
   async #run(): Promise<void> {
@@ -95,7 +103,7 @@ export class Poller {
         } catch (error) {
           log.error({ err: error }, 'claiming due competitors failed');
         }
-        for (const id of claimed) this.#track(this.#pollOne(id));
+        for (const id of claimed) this.#track(id, this.#pollOne(id));
       }
       // If we filled every free slot there may be more due work: claim again as soon as a
       // slot frees up. Otherwise nothing is due right now: look again after idleMs.
@@ -104,8 +112,8 @@ export class Poller {
     }
   }
 
-  #track(poll: Promise<void>): void {
-    this.#inFlight.add(poll);
+  #track(competitorId: string, poll: Promise<void>): void {
+    this.#inFlight.set(poll, competitorId);
     void poll.finally(() => {
       this.#inFlight.delete(poll);
       this.#wake?.();
@@ -126,17 +134,30 @@ export class Poller {
     });
   }
 
+  /** Resolves with the fetch outcome, or as a failed "deadline" poll if it takes too long. */
+  #withDeadline(fetch: Promise<FetchOutcome>): Promise<FetchOutcome> {
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<FetchOutcome>((resolve) => {
+      timer = setTimeout(
+        () => resolve({ kind: 'failed', reason: 'deadline', detail: 'deadline', attempts: 0 }),
+        this.#opts.pollDeadlineMs,
+      );
+    });
+    return Promise.race([fetch, deadline]).finally(() => clearTimeout(timer));
+  }
+
   async #pollOne(competitorId: string): Promise<void> {
     const { db, fetchListing, log, onRecorded } = this.#opts;
     const started = performance.now();
     try {
-      const outcome = await fetchListing(competitorId);
+      const outcome = await this.#withDeadline(fetchListing(competitorId));
       const result = toPollResult(
         competitorId,
         outcome,
         new Date(),
         Math.round(performance.now() - started),
       );
+      if (this.#abandoned.has(competitorId)) return; // released at shutdown
       const recorded = await recordPoll(db, result);
       if (recorded?.event) {
         log.info({ competitorId, event: recorded.event, pollId: recorded.pollId }, 'listing event');
@@ -145,6 +166,7 @@ export class Poller {
     } catch (error) {
       // Lost poll: logged, and the competitor is polled again next interval.
       log.error({ err: error, competitorId }, 'poll failed to save');
+      await releaseClaim(db, competitorId).catch(() => undefined); // else it waits for the lease
     }
   }
 }

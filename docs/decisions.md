@@ -139,7 +139,7 @@ At 6,000 competitors every 15 minutes, 90 days is about 52M poll rows, roughly 5
 - The database drives it. Each loop claims due competitors oldest-first, with `FOR UPDATE SKIP LOCKED`, and pushes `next_poll_at` a full interval ahead **in the same statement, before fetching**.
 - Several pollers (processes or replicas) never get the same competitor. A crash or restart can lose at most the claimed polls, which are re-polled next interval, and can never double-poll.
 - Under overload, everyone falls behind evenly, because the most overdue are always claimed first.
-- Up to 16 fetches are in flight at a time; the shared rate limiter does the pacing.
+- Up to 16 fetches are in flight at a time; the shared rate limiter does the pacing. (Amended by D14: a claim is also a 60 s lease, so a competitor is never polled while its previous fetch is running.)
 - The next poll is due an interval after it was **claimed**, not after it was due. So a backlog doesn't turn into a catch-up storm.
 
 **Saving a poll** is one transaction: lock the competitor row, upsert the version, insert the poll and update the detection state. A competitor deleted while its fetch was in flight is simply dropped.
@@ -215,3 +215,36 @@ The schemas live in `contract/` and are enforced on both sides: Fastify serialis
 Routing is about 15 lines over the History API instead of a router library, since there are only two routes.
 
 **Not done:** frontend unit tests. The UI was checked end to end in a browser against the live stack, and the contract it depends on is tested on the backend.
+
+## D14. Findings from the chaos run
+
+*2026-12-06.* `scripts/chaos/run.sh` runs a fresh stack with 5 s polls, an LLM cap of 6 and a 3 s LLM timeout. The source's versions are frozen, so any change event that isn't one of the six manual advances is a false change. It applies, one at a time:
+- 100% incomplete listings, 100% 5xx, 100% hangs, 100% slow (8 s)
+- an app restart mid-run
+- a 1 req/s rate limit
+- the default fault mix
+- a slow LLM (5 s, above the timeout), an LLM that fails once, and the cap
+
+**What held from the start:**
+- No false changes. There were no events in any fault phase.
+- 429s were absorbed: every poll in the rate-limit phase succeeded.
+- Failed and incomplete polls were recorded, not compared.
+- Summaries: the slow LLM ended `failed` after 3 timeouts; the failing LLM was retried, then `ready`; the cap gave `cap_reached` on exactly the 7th call.
+- Every snapshot had exactly one of `summary` or `summaryReason`, and the reasons were right.
+
+**Bug 1, overlapping polls.**
+- **Symptom:** two polls of the same competitor 0.4 s apart, against a 5 s interval. A fetch slower than the interval (a slow source, a hang plus retries) let the competitor become due and be claimed again while the first fetch was still running. Two fetches could then commit out of order and produce a false change.
+- **Fix:** the claim also sets `claimed_until`, a lease. Claiming skips competitors with a live lease, and saving the poll clears it. A slow fetch now delays the next poll instead of overlapping it.
+- **Tests:** at most one fetch per competitor in flight; an expired lease is claimable again.
+
+**Bug 2, introduced by the first fix and caught by the second run: polling stalled after a restart.**
+- **Cause:** this Docker setup SIGKILLs the container about 3 s after SIGTERM (exit 137). That was shorter than the 5 s grace the poller waited for slow fetches, so the claims of in-flight polls were never released, and the 5-minute lease kept those competitors unpolled.
+- **Fixes:**
+  - `stop()` releases the claims of in-flight polls immediately and discards their late results; the next process polls them straight away.
+  - The lease is down to 60 s, and every poll has a 50 s deadline, after which it is recorded as `failed: deadline`. A live poller therefore never outlives its claim, and a hard kill (SIGKILL, OOM) costs those competitors at most about a minute.
+  - Compose sets `stop_grace_period: 10s` explicitly.
+- **Tests:** shutdown releases claims in under 500 ms; a fetch past its deadline is recorded as failed and its claim cleared; the lease outlasts the deadline.
+
+**Third run:** the same 11 events, which were the only real ones; 0 overlapping fetches; 0 out-of-order commits; shutdown to polling again in 0.6 s, with no stuck claims.
+
+**Not covered by the run:** garbage LLM answers (the mock can't produce them) and OpenRouter's error-in-a-200 responses. Both are covered by unit tests against a fake server.

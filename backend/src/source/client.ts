@@ -9,7 +9,8 @@ export type FailureReason =
   | 'network' // connection refused, reset, DNS…
   | 'rate_limited' // still 429 after maxRateLimitRetries
   | 'unexpected_status' // any other non-200/404 status
-  | 'invalid_json'; // 200 whose body is not JSON
+  | 'invalid_json' // 200 whose body is not JSON
+  | 'deadline'; // the poller gave up on the whole fetch (see POLL_DEADLINE_MS)
 
 export type FetchOutcome =
   | { kind: 'ok'; body: unknown; attempts: number }
