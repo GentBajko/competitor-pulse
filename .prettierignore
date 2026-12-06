@@ -1,0 +1,4 @@
+files/
+**/*.md
+backend/drizzle/
+package-lock.json

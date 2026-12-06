@@ -1,0 +1,95 @@
+name: competitor-pulse
+
+# `docker compose up` starts Postgres, the two provided services and the app.
+# The app is configured only through the environment below. Unset (empty) values fall back to
+# the defaults in backend/src/config.ts; see .env.example for every knob.
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: competitor_pulse
+      POSTGRES_PASSWORD: competitor_pulse
+      POSTGRES_DB: competitor_pulse
+    ports:
+      - '${POSTGRES_HOST_PORT:-55432}:5432'
+    volumes:
+      # Postgres 18 images keep their data under /var/lib/postgresql/18/docker.
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U competitor_pulse -d competitor_pulse']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Provided with the brief and run unmodified: each folder is its own build context.
+  listing-source:
+    build:
+      context: ./files/listing-source
+      dockerfile_inline: |
+        FROM node:26-alpine
+        WORKDIR /srv
+        COPY . .
+        USER node
+        EXPOSE 4002
+        CMD ["node", "listing-source-server.mjs"]
+    ports:
+      - '4002:4002'
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:4002/health']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mock-llm:
+    build:
+      context: ./files/mock-llm
+      dockerfile_inline: |
+        FROM python:3.14-alpine
+        WORKDIR /srv
+        COPY . .
+        USER nobody
+        EXPOSE 4001
+        CMD ["python3", "-u", "mock-llm-server.py"]
+    ports:
+      - '4001:4001'
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:4001/control/stats']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  app:
+    build: .
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4000
+      DATABASE_URL: postgres://competitor_pulse:competitor_pulse@postgres:5432/competitor_pulse
+      # Point these at your own instances to swap the provided services out.
+      SOURCE_BASE_URL: ${SOURCE_BASE_URL:-http://listing-source:4002}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://mock-llm:4001/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_TIMEOUT_MS: ${LLM_TIMEOUT_MS:-}
+      LLM_DAILY_CAP: ${LLM_DAILY_CAP:-}
+      # Production default is 900 s; poll every minute locally so changes show up quickly.
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-60}
+      SOURCE_RATE_LIMIT_PER_SECOND: ${SOURCE_RATE_LIMIT_PER_SECOND:-}
+      SOURCE_TIMEOUT_MS: ${SOURCE_TIMEOUT_MS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-}
+    ports:
+      - '${APP_PORT:-4000}:4000'
+    extra_hosts:
+      # Lets SOURCE_BASE_URL / LLM_BASE_URL point at services running on the host machine.
+      - 'host.docker.internal:host-gateway'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:4000/api/health']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  pgdata:
