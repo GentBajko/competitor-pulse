@@ -11,8 +11,8 @@ What we decided, why, and what we considered instead. The evidence behind the so
 A poll is **changed** when the competitor's canonical listing differs from its **last confirmed state**, or when the competitor goes from listed to not listed, or back. We compare against the last confirmed state, not the previous poll, so "A, failed poll, A" is not a change.
 
 **Compared:** `title`, `tagline`, `price` and `description` only, after canonicalisation.
-- **Text:** decode HTML entities, Unicode NFKC, collapse whitespace, trim. Case and punctuation are kept, because the source never varies them. There is no similarity threshold: a one-word edit ("now free") is exactly what a PM wants to see.
-- **Price:** parsed into amount, currency, per-seat or flat, and billing period, with 0 or "Free" meaning free (currency ignored). A difference in any part is a change, so €10/seat/mo → €96/yr counts. A price we can't parse falls back to comparing the canonical string, and gets logged.
+- **Text:** decode HTML entities, Unicode NFKC, collapse whitespace, trim, and compare case-insensitively. Case changes don't count (amended 2026-12-06, see D10). Punctuation is kept. There is no similarity threshold: a one-word edit ("now free") is exactly what a PM wants to see.
+- **Price:** parsed into amount, currency, per-seat or flat, and billing period, with 0 or "Free" meaning free (currency ignored). A difference in any part is a change, so €10/seat/mo → €96/yr counts. A price we can't parse makes the listing **incomplete**; we don't guess and don't compare it (amended 2026-12-06, see D10).
 
 **Changed, summarised by a template with no LLM call:** delisted (a 404 after a listed state) and listed again. If a relisted listing's content differs from its last listed state, that content change gets an LLM summary. One 404 is enough to mark a competitor delisted.
 
@@ -91,3 +91,29 @@ Vitest with Testcontainers: one `postgres:18-alpine` container per test run (the
 **Considered instead:**
 - An in-process Postgres such as PGlite: no Docker needed, but a different driver and gaps in behaviour such as advisory locks.
 - Mocking the database: the bugs that matter (queries, constraints, concurrency) would go untested.
+
+## D10. Fetching and normalising listings
+
+*Decided 2026-12-06.*
+
+**Rate limit.** One `RateLimiter` is shared by every request to the source, because the source's limit is global. It spaces requests evenly, with no burst, at **80% of `SOURCE_RATE_LIMIT_PER_SECOND`** (4 req/s at the default 5), leaving room for retries and timing jitter. Every attempt takes a slot, retries included, because the source counts every request (404s, 5xx and hung requests too). A 429 pauses the **whole limiter** until `Retry-After` (whole seconds or an HTTP date; 1 s if it's missing, at most 60 s), including requests already waiting for a slot.
+
+**Timeouts and retries.**
+- Every attempt has `SOURCE_TIMEOUT_MS` (default 10 s), covering headers and body. That's above the source's 8 s slow responses and far below its 60 s hangs.
+- 5xx, timeouts and network errors get **2 retries** with full-jitter exponential backoff (random in [0, 500 ms × 2ⁿ)).
+- A 429 gets up to 5 retries, each after the pause.
+- A 404 means not listed, and is not retried. Other 4xx statuses and a non-JSON 200 are failures without retry: retrying won't change them.
+- In a live run at the default fault rates, 240 fetches needed 251 requests at 3.8 req/s, with no 429s and every retry recovering.
+
+**Normalisation.**
+- Only `title`, `tagline`, `price` and `description` are read.
+- Text is cleaned for display: entities decoded, NFKC, whitespace collapsed, trimmed. It is case-folded only for comparison.
+- The price is parsed into `{amount in minor units, currency, per-seat, period}` or `free`. The parser accepts `$`, `€` and `£` symbols or ISO codes, before or after the amount; the periods mo, month, monthly, yr, year, annual(ly) and week; and the units seat, user and member. It also accepts the structured `{amount, currency, period}` shape from the fixture format.
+- The hash is the SHA-256 of `[normalisation version, title, tagline, price key, description]` in comparison form. Bumping the version means old and new hashes are never compared.
+- A field that is missing, `null`, empty, whitespace-only or the wrong type makes the listing `incomplete`, and so does a price that doesn't parse (e.g. "Contact sales", or "$39" with no period). An incomplete listing keeps what could be read, for display, but has no hash.
+- A body that isn't a JSON object is `invalid`.
+
+**Considered instead:**
+- A burst-capable token bucket matching the source's capacity of 5: faster first requests, but bursts leave no room for retries.
+- Per-request backoff on 429 without a global pause: other requests would keep hitting the limit.
+- Comparing case-sensitively, which was D1's first version. The decision was to never count case changes.
