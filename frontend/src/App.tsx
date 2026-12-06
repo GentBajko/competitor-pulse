@@ -1,34 +1,10 @@
-import { useEffect, useState } from 'react';
-import type { HealthResponse } from '@competitor-pulse/contract';
-import { getHealth } from './api.ts';
-
-type State =
-  { kind: 'loading' } | { kind: 'ok'; health: HealthResponse } | { kind: 'error'; message: string };
+import { CompetitorListView } from './CompetitorListView.tsx';
+import { TimelineView } from './TimelineView.tsx';
+import { usePath } from './navigation.ts';
 
 export function App() {
-  const [state, setState] = useState<State>({ kind: 'loading' });
-
-  useEffect(() => {
-    getHealth()
-      .then((health) => setState({ kind: 'ok', health }))
-      .catch((error: unknown) =>
-        setState({
-          kind: 'error',
-          message: error instanceof Error ? error.message : String(error),
-        }),
-      );
-  }, []);
-
-  return (
-    <main>
-      <h1>CompetitorPulse</h1>
-      {state.kind === 'loading' && <p>Checking the backend…</p>}
-      {state.kind === 'ok' && (
-        <p>
-          Backend: {state.health.status}, database: {state.health.database}
-        </p>
-      )}
-      {state.kind === 'error' && <p role="alert">Backend unavailable: {state.message}</p>}
-    </main>
-  );
+  const path = usePath();
+  const match = /^\/competitors\/([^/]+)\/?$/.exec(path);
+  if (match?.[1]) return <TimelineView id={decodeURIComponent(match[1])} />;
+  return <CompetitorListView />;
 }

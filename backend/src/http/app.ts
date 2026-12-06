@@ -7,6 +7,7 @@ import {
   validatorCompiler,
   type ZodTypeProvider,
 } from 'fastify-type-provider-zod';
+import { apiRoutes, type ApiDeps } from './api-routes.ts';
 
 export type AppDeps = {
   checkDatabase: () => Promise<boolean>;
@@ -14,6 +15,8 @@ export type AppDeps = {
   staticDir: string | null;
   /** Pino log level; omit to disable logging (tests). */
   logLevel?: string;
+  /** The competitors/snapshots API; omitted in tests that only exercise the shell. */
+  api?: ApiDeps;
 };
 
 // A request for a page (not an API call or a file such as /assets/app.js) gets the SPA shell.
@@ -50,6 +53,8 @@ export async function buildApp(deps: AppDeps) {
       });
     },
   );
+
+  if (deps.api) await app.register(apiRoutes, deps.api);
 
   const { staticDir } = deps;
   if (staticDir) {

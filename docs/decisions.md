@@ -185,3 +185,33 @@ At 6,000 competitors every 15 minutes, 90 days is about 52M poll rows, roughly 5
 - Summarising inside the poll transaction: an LLM outage would stall polling.
 - Backfilling capped changes the next day: it would eat the next day's budget with stale changes.
 - Retrying garbage answers: the same prompt usually yields the same garbage, and every retry costs a call against the cap.
+
+## D13. API and frontend
+
+*Decided 2026-12-06.*
+
+**The brief's contract, exactly, with additions on top.** The four routes and their status codes are as specified. `GET …/snapshots` still returns a plain array. Every field the brief lists is present, and extras sit next to them:
+
+- **Competitor:** `sourceStatus` (`not_polled_yet` | `listed` | `not_found` | `removed`), `title`, `lastPolledAt`, `lastChangeAt` and `changedInLast24h`.
+- **Snapshot:** `id`, `outcome`, `event`, `summaryStatus`, `detail`, and:
+  - **`summaryReason`**: one sentence, non-null exactly when `summary` is null. It covers the first snapshot, no change, an incomplete or failed poll, not found, and every summary state (being written, failed N times, unusable, cap reached).
+  - **`changes`**: the field diff for changed and returned snapshots. The UI shows it when there is no summary.
+- A snapshot's listing fields are `null` when the poll returned no usable listing. We don't fill them in from an earlier poll, because that would show data we didn't see.
+
+The schemas live in `contract/` and are enforced on both sides: Fastify serialises responses through them, and the frontend parses them.
+
+**Pagination** uses `?limit` (default 50, at most 200) and `?before=<cursor>`, with the next cursor in an `X-Next-Cursor` header. The body stays the brief's array. The cursor is a keyset over `(fetched_at, id)`, so a page costs the same however deep it is. It is opaque, and a malformed one is a 400.
+
+**Adding an unknown id is allowed.** Competitors can disappear and come back, and the source has no endpoint that lists ids, so a 404 on the first poll proves nothing. The id is polled like any other and shown as "not found at source" until it appears. Invalid ids (outside `[A-Za-z0-9._-]`, max 100) are a 400. An id that is already tracked is a 409.
+
+**Deleting stops polling but keeps the history** (soft delete, `deleted_at`). The poller skips deleted competitors, and a poll that was in flight during the delete is dropped. The timeline of a removed competitor stays readable, and adding it again resumes polling with its history and baseline intact. Deleting an id that isn't tracked is a 404.
+
+**List view without scanning history.** `last_polled_at` and `last_change_at` live on the competitor row, updated in the poll transaction, so the 24h badge and the list are O(competitors).
+
+**Frontend.** Two unstyled views, with plain tables and native elements:
+- The list: add, remove (with a confirm), source status, the 24h badge, last change and last poll. It refreshes every 10 s.
+- The timeline: newest first; the listing fields; the summary, or the reason in italics plus the diff; "Load older" pagination.
+
+Routing is about 15 lines over the History API instead of a router library, since there are only two routes.
+
+**Not done:** frontend unit tests. The UI was checked end to end in a browser against the live stack, and the contract it depends on is tested on the backend.

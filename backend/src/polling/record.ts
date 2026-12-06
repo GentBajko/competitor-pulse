@@ -1,7 +1,7 @@
 // Saves one poll: the poll row, its listing version (stored once per distinct content) and the
 // competitor's change-detection state, all in one transaction. The competitor row is locked
 // for the duration, so two writers for the same competitor can't interleave.
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import type { Db } from '../db/client.ts';
 import { competitors, listingVersions, polls, summaries } from '../db/schema.ts';
 import type { Listing } from '../listing/normalize.ts';
@@ -76,7 +76,7 @@ function initialSummary(
   }
 }
 
-/** Returns null when the competitor no longer exists (deleted while its fetch was in flight). */
+/** Returns null when the competitor was removed while its fetch was in flight. */
 export async function recordPoll(db: Db, poll: PollResult): Promise<RecordedPoll | null> {
   return db.transaction(async (tx) => {
     const [current] = await tx
@@ -88,7 +88,7 @@ export async function recordPoll(db: Db, poll: PollResult): Promise<RecordedPoll
       })
       .from(competitors)
       .leftJoin(listingVersions, eq(listingVersions.id, competitors.baselineVersionId))
-      .where(eq(competitors.id, poll.competitorId))
+      .where(and(eq(competitors.id, poll.competitorId), isNull(competitors.deletedAt)))
       .for('update', { of: competitors });
     if (!current) return null;
 
@@ -136,6 +136,8 @@ export async function recordPoll(db: Db, poll: PollResult): Promise<RecordedPoll
         availability: detection.state.availability,
         consecutiveNotFound: detection.state.consecutiveNotFound,
         baselineVersionId: versionId ?? current.baselineVersionId,
+        lastPolledAt: poll.fetchedAt,
+        ...(isChange(detection.event) ? { lastChangeAt: poll.fetchedAt } : {}),
       })
       .where(eq(competitors.id, poll.competitorId));
 

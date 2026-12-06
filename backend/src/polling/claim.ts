@@ -13,7 +13,7 @@ export async function claimDue(db: Db, limit: number, intervalSeconds: number): 
     with due as (
       select id, next_poll_at
       from competitors
-      where next_poll_at <= now()
+      where next_poll_at <= now() and deleted_at is null
       order by next_poll_at, id
       limit ${limit}
       for update skip locked

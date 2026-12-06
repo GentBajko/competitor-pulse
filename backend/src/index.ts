@@ -30,6 +30,7 @@ const staticDir = existsSync(FRONTEND_DIST) ? FRONTEND_DIST : null;
 const app = await buildApp({
   staticDir,
   logLevel: config.server.logLevel,
+  api: { db, dailyCap: config.llm.dailyCap },
   checkDatabase: async () => {
     try {
       await pool.query('select 1');

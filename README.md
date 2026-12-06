@@ -2,7 +2,7 @@
 
 Tracks competitor product listings over time and uses an LLM to explain, in plain English, what changed between consecutive snapshots.
 
-> Work in progress: the project is set up (stack, database, migrations, Docker). Tracking, polling, diffing and summaries are coming step by step. Decisions are recorded in [docs/decisions.md](docs/decisions.md), and observed behaviour of the provided services in [docs/source-notes.md](docs/source-notes.md).
+Decisions are recorded in [docs/decisions.md](docs/decisions.md), and the observed behaviour of the provided services in [docs/source-notes.md](docs/source-notes.md).
 
 ## Run it
 
@@ -18,6 +18,22 @@ This starts Postgres, the provided listing source and mock LLM (unmodified, from
 | Mock LLM | 4001 |
 | Listing source | 4002 |
 | Postgres | 55432 |
+
+## API
+
+The four routes from the brief, plus extra fields:
+
+```
+GET    /api/competitors                      -> [Competitor]      200
+POST   /api/competitors      { "id": string } -> Competitor        201 (400 invalid id, 409 already tracked)
+DELETE /api/competitors/:id                                        204 (404 not tracked)
+GET    /api/competitors/:id/snapshots        -> [Snapshot]        200, newest first (404 unknown)
+GET    /api/health                           -> { status, database }
+```
+
+- **Snapshots:** each has the brief's fields, plus `summaryReason` (why `summary` is null), `changes` (the field diff), `outcome`, `event`, `summaryStatus` and `detail`.
+- **Pagination:** use `?limit=` (default 50, max 200) and `?before=<cursor>`. The next cursor is in the `X-Next-Cursor` response header.
+- **Schemas:** [contract/src/index.ts](contract/src/index.ts) has the full definitions.
 
 ## Configuration
 
